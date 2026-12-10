@@ -45,7 +45,7 @@
 #include "icons/icons_196x196.h"
 
 #ifdef EPD_PANEL_GENERIC_BW_V2
-GxEPD2_BW<GxEPD2_750_T7, GxEPD2_750_T7::HEIGHT> display(GxEPD2_750_T7(PIN_EPD_CS, PIN_EPD_DC, PIN_EPD_RST,
+GxEPD2_BW<EpdBwV2Driver, EpdBwV2Driver::HEIGHT> display(EpdBwV2Driver(PIN_EPD_CS, PIN_EPD_DC, PIN_EPD_RST,
                                                                       PIN_EPD_BUSY));
 #endif
 #ifdef EPD_PANEL_GENERIC_3C_B
@@ -89,12 +89,61 @@ static void disableEpdBusyWakeup() {
 #endif
 }
 
+// Longest light sleep per BUSY wait. The panel's BUSY wakeup normally ends the
+// sleep; this timer only lets GxEPD2's busy timeout (which cannot run while the
+// CPU sleeps) end a wait on a stuck BUSY line. It is longer than every
+// supported panel's normal refresh (up to 40 s) and at least as long as every
+// GxEPD2 busy timeout used here (10-60 s), so it only fires on a stuck line.
+static constexpr uint64_t EPD_BUSY_SLEEP_MAX_US = 60ULL * 1000000ULL;
+
+// Set when a BUSY wait may have failed since the last initDisplay(). GxEPD2
+// checks its busy timeout only after this callback returns, so a wait can time
+// out only when the callback returns with BUSY still asserted: the timer above
+// fired, light sleep failed, or something else woke the CPU early.
+static bool epdBusyWaitFailed = false;
+
+// Shortest BUSY wait that counts as a panel refresh. GxEPD2's measured
+// power-on waits for the supported panels take 70-172 ms; the shortest full
+// refresh (the GDEY075T7's fast waveform) takes about 1.17 s.
+static constexpr unsigned long EPD_REFRESH_MIN_BUSY_MS = 500;
+
+// Set once a BUSY wait since the last initDisplay() lasted at least
+// EPD_REFRESH_MIN_BUSY_MS and ended with the panel ready. A render without one
+// did not refresh the panel: e.g. a disconnected panel whose BUSY line rests
+// at its ready level, or a refresh command lost after a successful power-on.
+static bool epdRefreshObserved = false;
+
 // Callback function for light sleep while epaper driver is busy.
 void beginLightSleep(const void *) {
   LOG_DEBUG("Entering light sleep at %ss", String(millis() / 1000.0, 1).c_str());
   Serial.flush();  // Ensure all serial output is sent before sleeping
-  esp_light_sleep_start();
+  esp_sleep_enable_timer_wakeup(EPD_BUSY_SLEEP_MAX_US);
+  // GxEPD2 calls this only while BUSY is asserted, and a successful wait ends
+  // with a single call because the BUSY wakeup fires when the panel is ready,
+  // so the sleep time is how long the panel stayed busy.
+  const unsigned long sleepStart = millis();
+  const esp_err_t sleepResult = esp_light_sleep_start();
+  // Disarm at once so the timer cannot leak into a later deep sleep (the
+  // critically-low-battery deep sleep has no wakeup source on purpose).
+  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
+  if (digitalRead(PIN_EPD_BUSY) == BUSY_LEVEL) {
+    if (!epdBusyWaitFailed) {  // log once per render; a failing sleep repeats
+      LOG_WARNING("E-paper BUSY still active after light sleep (%s, wakeup cause %d)", esp_err_to_name(sleepResult),
+                  static_cast<int>(esp_sleep_get_wakeup_cause()));
+    }
+    epdBusyWaitFailed = true;
+  } else if (millis() - sleepStart >= EPD_REFRESH_MIN_BUSY_MS) {
+    epdRefreshObserved = true;
+  }
   LOG_DEBUG("Woke up from light sleep at %ss", String(millis() / 1000.0, 1).c_str());
+}
+
+/* Returns true if the panel ran a refresh since the last initDisplay() and
+ * every BUSY wait ended with the panel ready (no GxEPD2 busy timeout), i.e.
+ * the last refresh ran and completed.
+ */
+bool epdRefreshCompleted() {
+  return epdRefreshObserved && !epdBusyWaitFailed && digitalRead(PIN_EPD_BUSY) != BUSY_LEVEL;
 }
 
 /* Keep the e-paper output pins driven during light sleep. Targets with the
@@ -236,6 +285,8 @@ void drawMultiLnString(int16_t x, int16_t y, const String &text, alignment_t ali
 /* Initialize e-paper display
  */
 void initDisplay() {
+  epdBusyWaitFailed = false;
+  epdRefreshObserved = false;
   pinMode(PIN_EPD_PWR, OUTPUT);
   digitalWrite(PIN_EPD_PWR, HIGH);
   // GxEPD2's init() presets the RST/DC/CS pins with digitalWrite before its
@@ -270,6 +321,9 @@ void initDisplay() {
     display.epd2.setBusyCallback(beginLightSleep);  // Set busy callback for light sleep during rendering
   } else {
     LOG_CRITICAL("Failed to configure wakeup source for light sleep");
+    // Without the callback, GxEPD2's polling busy timeouts cannot be observed,
+    // so do not report this render as complete.
+    epdBusyWaitFailed = true;
   }
   return;
 }  // end initDisplay
@@ -840,6 +894,105 @@ void drawCurrentVisibility(const current_t &current) {
 #endif
   // end drawCurrentInPressure
 
+#if defined(POS_INTEMPERATURE) || defined(POS_INHUMIDITY)
+  /* Draw a left-panel tile label that stays clear of the neighbouring tile and,
+   * in the right column, of the outlook graph's temperature labels (some
+   * translations are long). Labels that do not fit use the smaller font. There
+   * is no room for a second line above the value, so a label that still does
+   * not fit drops trailing words; the tile's icon still identifies it.
+   */
+  static void drawLeftPanelLabel(int PosX, int PosY, const char *label) {
+    const int x = 48 + (162 * PosX);
+    int maxWidth = 162 - 8 - 48;  // same text width as drawCurrentMoonphase
+    if (PosX == 1) {
+      // drawOutlookGraph() right-aligns its temperature axis labels in
+      // FONT_8pt8b at xPos0 - 8 (xPos0 = 350). End 3 px before the widest
+      // likely one: 100 degrees in Fahrenheit or -20 degrees in a cold winter.
+      display.setFont(&FONT_8pt8b);
+      int tickWidth = 0;
+      for (const char *tick : {"100\260", "-20\260"}) {
+        const int w = getStringWidth(tick);
+        if (w > tickWidth) {
+          tickWidth = w;
+        }
+      }
+      const int graphRoom = (350 - 8 - tickWidth) - 3 - x;
+      if (graphRoom < maxWidth) {
+        maxWidth = graphRoom;
+      }
+    }
+    String text = label;
+    display.setFont(&FONT_7pt8b);
+    if (getStringWidth(text) > maxWidth) {
+      display.setFont(&FONT_5pt8b);
+      int lastSpace = text.lastIndexOf(' ');
+      while (getStringWidth(text) > maxWidth && lastSpace > 0) {
+        text.remove(lastSpace);
+        lastSpace = text.lastIndexOf(' ');
+      }
+    }
+    drawString(x, 204 + 10 + (48 + 8) * PosY, text, LEFT);
+  }
+#endif
+
+// drawCurrentInTemperature
+#ifdef POS_INTEMPERATURE
+  void drawCurrentInTemperature(std::optional<float> inTemperature) {
+    String dataStr;
+    int PosX = (POS_INTEMPERATURE % 2);
+    int PosY = static_cast<int>(POS_INTEMPERATURE / 2);
+
+    // icons
+    display.drawInvertedBitmap(162 * PosX, 204 + (48 + 8) * PosY, house_thermometer_48x48, 48, 48, GxEPD_BLACK);
+
+    // labels
+    drawLeftPanelLabel(PosX, PosY, TXT_INDOOR_TEMPERATURE);
+
+    // indoor temperature
+    display.setFont(&FONT_12pt8b);
+    if (inTemperature.has_value()) {
+#ifdef UNITS_TEMP_KELVIN
+      dataStr = String(std::round(celsius_to_kelvin(inTemperature.value()) * 10) / 10.0f, 1) + "K";
+#endif
+#ifdef UNITS_TEMP_CELSIUS
+      dataStr = String(std::round(inTemperature.value() * 10) / 10.0f, 1) + "\260C";
+#endif
+#ifdef UNITS_TEMP_FAHRENHEIT
+      dataStr = String(static_cast<int>(std::round(celsius_to_fahrenheit(inTemperature.value())))) + "\260F";
+#endif
+    } else {
+      dataStr = "--";
+    }
+    drawString(48 + (162 * PosX), 204 + 17 / 2 + (48 + 8) * PosY + 48 / 2, dataStr, LEFT);
+  }
+#endif
+  // end drawCurrentInTemperature
+
+// drawCurrentInHumidity
+#ifdef POS_INHUMIDITY
+  void drawCurrentInHumidity(std::optional<float> inHumidity) {
+    String dataStr;
+    int PosX = (POS_INHUMIDITY % 2);
+    int PosY = static_cast<int>(POS_INHUMIDITY / 2);
+
+    // icons
+    display.drawInvertedBitmap(162 * PosX, 204 + (48 + 8) * PosY, house_humidity_48x48, 48, 48, GxEPD_BLACK);
+
+    // labels
+    drawLeftPanelLabel(PosX, PosY, TXT_INDOOR_HUMIDITY);
+
+    // indoor humidity
+    display.setFont(&FONT_12pt8b);
+    dataStr = inHumidity.has_value() ? String(static_cast<int>(std::round(inHumidity.value()))) : "--";
+    drawString(48 + (162 * PosX), 204 + 17 / 2 + (48 + 8) * PosY + 48 / 2, dataStr, LEFT);
+    if (inHumidity.has_value()) {
+      display.setFont(&FONT_8pt8b);
+      drawString(display.getCursorX(), 204 + 17 / 2 + (48 + 8) * PosY + 48 / 2, "%", LEFT);
+    }
+  }
+#endif
+  // end drawCurrentInHumidity
+
   // End defining functions for left panel.
 
   /* This function is responsible for drawing the current conditions and
@@ -952,6 +1105,14 @@ void drawCurrentVisibility(const current_t &current) {
 
 #ifdef POS_INPRESSURE
     drawCurrentInPressure(inPressure);
+#endif
+
+#ifdef POS_INTEMPERATURE
+    drawCurrentInTemperature(report.sensor.temperature);
+#endif
+
+#ifdef POS_INHUMIDITY
+    drawCurrentInHumidity(report.sensor.humidity);
 #endif
     // end drawing left panel
   }  // end drawCurrentConditions

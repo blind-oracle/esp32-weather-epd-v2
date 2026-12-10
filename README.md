@@ -17,6 +17,7 @@ sleeps.
 - [Hardware and wiring](#hardware-and-wiring)
 - [Everything is a provider](#everything-is-a-provider)
 - [Configuration](#configuration)
+- [Power consumption](#power-consumption)
 - [Multiple devices](#multiple-devices)
 - [Home Assistant integration](#home-assistant-integration)
 - [QEMU unit tests](#qemu-unit-tests)
@@ -58,6 +59,21 @@ configuration.
 | Waveshare 7.5-inch e-paper (v1) | 640x384 | Black/White | Limited support; some information is not displayed |
 | Good Display GDEW075T8, 7.5-inch | 640x384 | Black/White | Limited support; some information is not displayed |
 | DKE DEPG0750RWF86BF (86BF), 7.5-inch | 800x480 | Red/Black/White | Supported |
+
+The 800x480 black/white panels (`GENERIC_BW_V2`) can use a fast full refresh:
+add `fastRefresh: true` to the `display` section of the configuration to
+refresh in about 1.2 s with one short flash instead of about 4.2 s with
+several:
+
+```yaml
+display:
+  panel: GENERIC_BW_V2
+  fastRefresh: true
+```
+
+Fast refresh works on the Good Display GDEY075T7 and newer Waveshare v2
+panels. It bypasses the panel's temperature compensation, so leave it off for
+displays in cold locations. The color and 640x384 panels do not support it.
 
 ## Quick start
 
@@ -281,8 +297,9 @@ one fetch operation when a service uses separate endpoints internally.
 
 Each capability can have at most one owner. The current, hourly, and daily
 forecast capabilities are required. Air quality is required when `AIR_QUALITY`
-is present in `rendering.leftPanelLayout`. Alerts and local sensor capabilities are
-optional. The configuration validator rejects unknown providers, duplicate
+is present in `rendering.leftPanelLayout`, and the matching local sensor
+capability is required for the indoor items `INTEMPERATURE`, `INHUMIDITY`, and
+`INPRESSURE`. Otherwise alerts and local sensor capabilities are optional. The configuration validator rejects unknown providers, duplicate
 capability ownership, missing required capabilities, and unsupported
 precipitation settings.
 
@@ -343,7 +360,7 @@ The main configuration groups are:
 
 | Group | Purpose |
 |---|---|
-| `display` | E-paper panel, driver board, and display pins |
+| `display` | E-paper panel, driver board, display pins, and fast refresh |
 | `providers` | Select forecast, air-quality, alert, and local sensor sources |
 | `wifi` | WiFi credentials and optional network settings |
 | `location` | Coordinates, city, and timezone |
@@ -369,6 +386,53 @@ rendering:
 
 The complete list of valid values and validation rules is defined in
 [`scripts/schema.py`](scripts/schema.py).
+
+## Power consumption
+
+A battery-powered display spends almost all of its energy while it is awake
+with WiFi on. Deep sleep between updates costs tens of microamps, mostly in
+the board's voltage regulator, battery divider, and LEDs. Most of the awake
+time goes to TLS handshakes, which are CPU-bound on these chips.
+
+The firmware keeps each wake short:
+
+- It is built with optimization (`-O2`) and precomputed elliptic-curve tables.
+- TLS prefers the P-256 key exchange, which the ESP32-C6 computes in hardware;
+  X25519 is disabled.
+- The CPU runs at 160 MHz only while the HTTPS requests run, and at 80 MHz
+  otherwise.
+- The WiFi access point and channel are remembered across deep sleep, so the
+  next join skips the channel scan (not when `wifi` sets `scan: true`). A
+  wake that fails after joining, such as a failed time sync or request,
+  forgets the access point. NTP skips its random start-up delay.
+- DHCP skips the client's address-conflict probe, which takes 1–2 s. Many
+  DHCP servers, such as the dnsmasq in many home routers, check an address
+  before offering it. If yours does not and another device has a static
+  address inside the DHCP range, the two devices can end up with the same
+  address. Keep static addresses outside the DHCP range, set `wifi.staticIp`,
+  or delete `CONFIG_LWIP_DHCP_DOES_NOT_CHECK_OFFERED_IP=y` from
+  `sdkconfig.defaults` to restore the probe.
+- The board light-sleeps while the panel refreshes, and an error screen that
+  is already displayed is not drawn again.
+
+These settings have the largest effect:
+
+| Setting | Effect |
+|---|---|
+| `schedule.refreshMinutes`, `bedTime`, `wakeTime` | Fewer wakes per day. One wake costs far more energy than an hour of deep sleep. |
+| Provider `transport` | `HTTPS_VERIFY` checks the server's certificate chain. `HTTPS_NO_VERIFY` skips those checks but accepts any server. `HTTP` avoids TLS entirely but sends your coordinates and data unencrypted. MeteoAlarm always uses HTTPS. |
+| `wifi.staticIp` | Skips DHCP. |
+| `display.fastRefresh` | Shorter panel refresh on supported panels. |
+| `logLevel: info` or higher | Less serial output; on the ESP32 boards, serial logging blocks while it transmits. |
+
+Hardware also matters:
+
+- A battery voltage divider draws current all the time: about 21 µA for
+  100 kΩ + 100 kΩ and about 2 µA for 1 MΩ + 1 MΩ at 4.2 V.
+- Power LEDs and voltage regulators with a high quiescent current often
+  dominate deep-sleep current; check your board's schematic.
+- With e-paper VCC wired to 3V3, the panel stays powered (in its hibernate
+  mode) during deep sleep.
 
 ## Multiple devices
 
