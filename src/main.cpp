@@ -300,7 +300,9 @@ void setup() {
                        batteryPercent, wifiRSSI, sensorExecution, environment_data.sensor);
   }
 
+#if defined(HOME_ASSISTANT_MQTT_ENABLED) && HOME_ASSISTANT_MQTT_ENABLED
   unsigned long apiRequestsStartTime = millis();
+#endif
   // The requests below are dominated by CPU-bound TLS handshakes. Drop back
   // as soon as they finish, before any error handling (MQTT, error screen).
   setCpuFrequencyMhz(CPU_FREQ_FETCH_MHZ);

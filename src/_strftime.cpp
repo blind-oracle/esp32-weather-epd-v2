@@ -468,7 +468,7 @@ size_t _strftime(char *s, size_t maxsize, const char *format, const struct tm *t
         struct tm non_const_timeptr;
 
         non_const_timeptr = *timeptr;
-        sprintf(tbuf, "%ld", mktime(&non_const_timeptr));
+        sprintf(tbuf, "%lld", (long long)mktime(&non_const_timeptr));
         break;
       }
 

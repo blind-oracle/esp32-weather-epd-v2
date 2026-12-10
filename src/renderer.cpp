@@ -1000,7 +1000,6 @@ void drawCurrentVisibility(const current_t &current) {
    */
   void drawCurrentConditions(const weather_report_t &report) {
     const current_t &current = report.forecast.current;
-    const std::optional<float> &inPressure = report.sensor.pressure;
     const moon_state_t &moon = report.moon;
     String dataStr, unitStr;
     // current weather icon
@@ -1104,7 +1103,7 @@ void drawCurrentVisibility(const current_t &current) {
 #endif
 
 #ifdef POS_INPRESSURE
-    drawCurrentInPressure(inPressure);
+    drawCurrentInPressure(report.sensor.pressure);
 #endif
 
 #ifdef POS_INTEMPERATURE
