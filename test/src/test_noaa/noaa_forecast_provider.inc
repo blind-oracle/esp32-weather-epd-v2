@@ -5,8 +5,10 @@
 #include <memory>
 #include <vector>
 #include "../string_stream.h"
+#include "../local_time_assert.h"
 #include "noaa_forecast_provider.h"
 #include "fetch_operation.h"
+#include "time_utils.h"
 
 namespace test_noaa {
 
@@ -147,12 +149,32 @@ static void test_dependency_graph() {
   }
 }
 
+/* test/configs/noaa.yml names the timezone America/New_York. The C library on
+ * the device knows no names and falls back to UTC for one, so the build must
+ * have resolved the name to its POSIX rule.
+ */
+static void test_configured_timezone_follows_daylight_saving() {
+  TEST_ASSERT_EQUAL_STRING("America/New_York", TIMEZONE);
+  applyTimezone();
+  TEST_ASSERT_LOCAL_TIME(1768478400, 7, 0, false);  // 2026-01-15 12:00 UTC, EST
+  TEST_ASSERT_LOCAL_TIME(1784116800, 8, 0, true);   // 2026-07-15 12:00 UTC, EDT
+  // Clocks go forward on 2026-03-08 at 07:00 UTC, from 02:00 to 03:00.
+  TEST_ASSERT_LOCAL_TIME(1772953200 - 1, 1, 59, false);
+  TEST_ASSERT_LOCAL_TIME(1772953200, 3, 0, true);
+  // Clocks go back on 2026-11-01 at 06:00 UTC, from 02:00 to 01:00.
+  TEST_ASSERT_LOCAL_TIME(1793512800 - 1, 1, 59, true);
+  TEST_ASSERT_LOCAL_TIME(1793512800, 1, 0, false);
+  unsetenv("TZ");
+  tzset();
+}
+
 void registerTests() {
   RUN_TEST(test_api_and_helpers);
   RUN_TEST(test_hourly_mapping);
   RUN_TEST(test_daily_mapping);
   RUN_TEST(test_points_and_observation_mapping);
   RUN_TEST(test_dependency_graph);
+  RUN_TEST(test_configured_timezone_follows_daylight_saving);
 }
 
 }  // namespace test_noaa
