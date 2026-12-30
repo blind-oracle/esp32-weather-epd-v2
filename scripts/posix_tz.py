@@ -40,48 +40,69 @@ _OFFSET = rf"[+\-]?{_CLOCK}"
 _DATE = r"(?:M\d{1,2}\.\d\.\d|J\d{1,3}|\d{1,3})"
 _TRANSITION = rf"{_DATE}(?:/{_OFFSET})?"
 _POSIX_RE = re.compile(
-    rf"{_ABBREVIATION}{_OFFSET}"
-    rf"(?:{_ABBREVIATION}(?:{_OFFSET})?(?:,{_TRANSITION},{_TRANSITION})?)?"
+    rf"(?P<std>{_ABBREVIATION})(?P<std_offset>{_OFFSET})"
+    rf"(?:(?P<dst>{_ABBREVIATION})(?P<dst_offset>{_OFFSET})?"
+    rf"(?:,(?P<start>{_TRANSITION}),(?P<end>{_TRANSITION}))?)?"
 )
+
+# Limits of a POSIX TZ string that the C library on the device (newlib,
+# _tzset_unlocked_r()) reads as intended. It reports no error: on a field it
+# rejects it silently falls back to UTC, and other fields it takes as they
+# come, so the checks have to happen here.
+_ABBREVIATION_MAX = 10  # newlib's TZNAME_MAX; a longer one drops the whole string
+_OFFSET_HOURS_MAX = 24  # POSIX
+# Zone files extend the changeover time from POSIX's 0..24 hours to -167..167
+# (America/Nuuk has /-1, Asia/Jerusalem /26). The toolchain's newlib reads
+# both; test_c_library_reads_changeover_times_beyond_one_day keeps watch.
+_CHANGEOVER_HOURS_MAX = 167
+
+
+# Both lookups below compare every component of a name with the listing of its
+# directory, not with the file system's idea of equality: a name must not
+# validate on a case-insensitive disk and then fail on another machine.
 
 
 def _system_file(name):
     """Path of the zone file in the system's timezone database, or None."""
-    parts = name.split("/")
     for root in zoneinfo.TZPATH:
-        directory = os.path.join(root, *parts[:-1])
-        # Compare with the directory listing, not with the file system's idea
-        # of equality: a name must not validate on a case-insensitive disk and
-        # then fail on another machine.
+        path = root
         try:
-            if parts[-1] not in os.listdir(directory):
-                continue
+            for part in name.split("/"):
+                if part not in os.listdir(path):
+                    path = None
+                    break
+                path = os.path.join(path, part)
         except OSError:
             continue
-        path = os.path.join(directory, parts[-1])
-        if os.path.isfile(path):
+        if path is not None and os.path.isfile(path):
             return path
     return None
 
 
+def _package_zone(name):
+    """Contents of the zone file in the ``tzdata`` package, or None."""
+    try:
+        entry = importlib.resources.files("tzdata.zoneinfo")
+    except ModuleNotFoundError:
+        return None
+    try:
+        for part in name.split("/"):
+            if part not in [child.name for child in entry.iterdir()]:
+                return None
+            entry = entry / part
+        return entry.read_bytes() if entry.is_file() else None
+    except OSError:
+        return None
+
+
 def _read_zone(name):
     """Contents of the zone file for a database name, or None if unknown."""
-    zone = None
     path = _system_file(name)
     if path is not None:
         with open(path, "rb") as handle:
             zone = handle.read()
     else:
-        try:
-            entry = importlib.resources.files("tzdata.zoneinfo")
-        except ModuleNotFoundError:
-            return None
-        for part in name.split("/"):
-            entry = entry / part
-        try:
-            zone = entry.read_bytes() if entry.is_file() else None
-        except OSError:
-            return None
+        zone = _package_zone(name)
     # The database directories also hold tables that are not zones.
     return zone if zone is not None and zone.startswith(b"TZif") else None
 
@@ -102,13 +123,69 @@ def database_available():
 
 
 def is_posix_string(value):
+    """Whether the value has the form of a POSIX TZ string (see rule_problem())."""
     return _POSIX_RE.fullmatch(value) is not None
+
+
+def _clock_problem(clock, hours_max, what):
+    """Why hh[:mm[:ss]] is out of range, or None."""
+    fields = [int(field) for field in clock.split(":")]
+    limits = ((hours_max, "hours"), (59, "minutes"), (59, "seconds"))
+    for field, (limit, unit) in zip(fields, limits):
+        if field > limit:
+            return f"{what} {clock} has {field} {unit} (at most {limit})"
+    return None
+
+
+def _date_problem(date):
+    """Why a changeover date is out of range, or None."""
+    if date.startswith("M"):
+        month, week, day = (int(field) for field in date[1:].split("."))
+        if not 1 <= month <= 12:
+            return f"{date} has month {month} (1 to 12)"
+        if not 1 <= week <= 5:
+            return f"{date} has week {week} (1 to 5)"
+        if day > 6:
+            return f"{date} has weekday {day} (0 to 6)"
+    elif date.startswith("J"):
+        if not 1 <= int(date[1:]) <= 365:
+            return f"{date} has day {int(date[1:])} (1 to 365)"
+    elif int(date) > 365:
+        return f"day {date} is past 365"
+    return None
+
+
+def rule_problem(rule):
+    """Why the device would not read a POSIX TZ string as intended, or None.
+
+    The string must have the form is_posix_string() accepts.
+    """
+    parts = _POSIX_RE.fullmatch(rule)
+    for abbreviation in (parts["std"], parts["dst"]):
+        if abbreviation and len(abbreviation.strip("<>")) > _ABBREVIATION_MAX:
+            return f"the abbreviation {abbreviation} is longer than {_ABBREVIATION_MAX} characters"
+    for offset in (parts["std_offset"], parts["dst_offset"]):
+        problem = offset and _clock_problem(offset.lstrip("+-"), _OFFSET_HOURS_MAX, "the UTC offset")
+        if problem:
+            return problem
+    for changeover in (parts["start"], parts["end"]):
+        if not changeover:
+            continue
+        date, _, clock = changeover.partition("/")
+        problem = _date_problem(date)
+        if problem:
+            return f"the changeover date {problem}"
+        problem = clock and _clock_problem(clock.lstrip("+-"), _CHANGEOVER_HOURS_MAX, "the changeover time")
+        if problem:
+            return problem
+    return None
 
 
 def resolve(value):
     """Return the POSIX TZ string for a timezone name or a POSIX TZ string.
 
-    Raises ValueError with a message for the user when the value is neither.
+    Raises ValueError with a message for the user when the value is neither,
+    or when the device would not read the string as intended.
     """
     looks_like_name = _NAME_RE.fullmatch(value) is not None
     if looks_like_name:
@@ -116,13 +193,22 @@ def resolve(value):
         if zone is not None:
             rule = _rule_of(zone)
             if rule and is_posix_string(rule):
-                return rule
+                problem = rule_problem(rule)
+                if problem is None:
+                    return rule
+                raise ValueError(
+                    f"the timezone database has the rule {rule} for '{value}', which the device "
+                    f"cannot use: {problem}. Write a POSIX TZ string instead, for example {EXAMPLE_RULE}"
+                )
             if not is_posix_string(value):
                 raise ValueError(
                     f"the timezone database on this machine has no usable rule for '{value}'; "
                     f"write the POSIX TZ string instead, for example {EXAMPLE_RULE}"
                 )
     if is_posix_string(value):
+        problem = rule_problem(value)
+        if problem is not None:
+            raise ValueError(f"the POSIX TZ string '{value}' cannot be used: {problem}")
         return value
     if looks_like_name and not database_available():
         raise ValueError(

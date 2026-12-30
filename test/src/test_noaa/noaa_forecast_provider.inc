@@ -168,6 +168,29 @@ static void test_configured_timezone_follows_daylight_saving() {
   tzset();
 }
 
+/* The build hands a zone's rule to the C library as the timezone database has
+ * it, and two rules there go beyond POSIX's changeover time of 0 to 24 hours.
+ * scripts/posix_tz.py accepts them because the library reads them; this test
+ * fails if a toolchain update changes that.
+ */
+static void test_c_library_reads_changeover_times_beyond_one_day() {
+  // America/Nuuk: summer time starts an hour before the last Sunday of March.
+  setenv("TZ", "<-02>2<-01>,M3.5.0/-1,M10.5.0/0", 1);
+  tzset();
+  TEST_ASSERT_LOCAL_TIME(1774744200, 22, 30, false);  // 2026-03-29 00:30 UTC
+  TEST_ASSERT_LOCAL_TIME(1774747800, 0, 30, true);    // 2026-03-29 01:30 UTC
+  TEST_ASSERT_LOCAL_TIME(1792888200, 23, 30, true);   // 2026-10-25 00:30 UTC
+  TEST_ASSERT_LOCAL_TIME(1792891800, 23, 30, false);  // 2026-10-25 01:30 UTC
+  // Asia/Jerusalem: summer time starts 26 hours into the fourth Thursday of
+  // March, that is on the Friday at 02:00.
+  setenv("TZ", "IST-2IDT,M3.4.4/26,M10.5.0", 1);
+  tzset();
+  TEST_ASSERT_LOCAL_TIME(1774567800, 1, 30, false);  // 2026-03-26 23:30 UTC
+  TEST_ASSERT_LOCAL_TIME(1774571400, 3, 30, true);   // 2026-03-27 00:30 UTC
+  unsetenv("TZ");
+  tzset();
+}
+
 void registerTests() {
   RUN_TEST(test_api_and_helpers);
   RUN_TEST(test_hourly_mapping);
@@ -175,6 +198,7 @@ void registerTests() {
   RUN_TEST(test_points_and_observation_mapping);
   RUN_TEST(test_dependency_graph);
   RUN_TEST(test_configured_timezone_follows_daylight_saving);
+  RUN_TEST(test_c_library_reads_changeover_times_beyond_one_day);
 }
 
 }  // namespace test_noaa
