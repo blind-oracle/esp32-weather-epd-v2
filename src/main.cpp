@@ -20,6 +20,10 @@
 #include <Arduino.h>
 #include <Preferences.h>
 #include <WiFi.h>
+#include <soc/soc_caps.h>
+#if SOC_USB_SERIAL_JTAG_SUPPORTED
+#include <hal/usb_serial_jtag_ll.h>
+#endif
 
 #include "_locale.h"
 #include "time_utils.h"
@@ -34,9 +38,12 @@
 #include "provider_result.h"
 #include "fetch_executor.h"
 #include "environment_sensor_fetch_operation.h"
+#include "hash_utils.h"
 #include "renderer.h"
 #include "moon_tools.h"
 #include "sun_tools.h"
+#include "tls_session_transport.h"
+#include "wake_schedule.h"
 #if defined(HOME_ASSISTANT_MQTT_ENABLED) && HOME_ASSISTANT_MQTT_ENABLED
 #include "home_assistant_mqtt_client.h"
 #endif
@@ -57,19 +64,61 @@ static constexpr uint32_t CPU_FREQ_FETCH_MHZ = 160;
 // RTC memory is re-initialized on reset, so a power cycle always redraws.
 RTC_DATA_ATTR static uint32_t shownErrorScreenHash = 0;
 
-static uint32_t fnv1aHash(uint32_t hash, const void *data, size_t length) {
-  const uint8_t *bytes = static_cast<const uint8_t *>(data);
-  for (size_t i = 0; i < length; ++i) {
-    hash ^= bytes[i];
-    hash *= 16777619u;
+// Content hash of the weather screen currently on the panel (0 = none, or not
+// known to be complete), kept across deep sleep so that an unchanged screen is
+// not refreshed again (display.maxScreenAgeMinutes).
+RTC_DATA_ATTR static uint32_t shownWeatherScreenHash = 0;
+
+// Phase durations of one wake in milliseconds, kept across deep sleep and
+// logged during the next wake. The serial port of boards with a native USB
+// console drops during the panel's light sleep, so the end of a wake cannot
+// be observed while it happens.
+struct wake_stats_t {
+  uint32_t magic;  // WAKE_STATS_MAGIC once the wake reached beginDeepSleep()
+  uint32_t wifiMs;
+  uint32_t timeSyncMs;
+  uint32_t fetchMs;
+  uint32_t mqttMs;
+  uint32_t drawMs;   // sun/moon state and the content-hash pass
+  uint32_t panelMs;  // rendering, transfer and refresh; 0 if the panel was not refreshed
+  uint32_t awakeMs;
+  uint32_t tlsHandshakes;
+  uint32_t tlsResumed;
+};
+static constexpr uint32_t WAKE_STATS_MAGIC = 0x57414B45;  // "WAKE"
+RTC_DATA_ATTR static wake_stats_t wakeStats = {};
+
+// What the previous wake recorded, set aside at boot until
+// logPreviousWakeStats() reports it.
+static wake_stats_t previousWakeStats = {};
+
+/* Log the phase durations of the previous wake once, if it reached deep sleep.
+ * Called right before the panel is driven, for the weather screen and for an
+ * error screen alike: boards with a native USB serial port (ESP32-C6) lose the
+ * port while the panel refreshes and need up to a second to get it back after
+ * a wake, so a host sees little of what is logged before that second is over
+ * and nothing of what is logged once the refresh has started.
+ */
+static void logPreviousWakeStats() {
+  if (previousWakeStats.magic != WAKE_STATS_MAGIC) {
+    return;  // already logged, first wake after a reset, or that wake ended in a low-battery sleep
   }
-  return hash;
+  LOG_INFO("Previous wake: awake %lu ms (WiFi %lu, time sync %lu, fetch %lu, MQTT %lu, draw %lu, panel %lu), "
+           "TLS sessions resumed: %lu of %lu",
+           static_cast<unsigned long>(previousWakeStats.awakeMs), static_cast<unsigned long>(previousWakeStats.wifiMs),
+           static_cast<unsigned long>(previousWakeStats.timeSyncMs),
+           static_cast<unsigned long>(previousWakeStats.fetchMs), static_cast<unsigned long>(previousWakeStats.mqttMs),
+           static_cast<unsigned long>(previousWakeStats.drawMs), static_cast<unsigned long>(previousWakeStats.panelMs),
+           static_cast<unsigned long>(previousWakeStats.tlsResumed),
+           static_cast<unsigned long>(previousWakeStats.tlsHandshakes));
+  previousWakeStats.magic = 0;
 }
 
 /* Draw an error screen unless the same screen is already displayed.
  */
 void showErrorScreen(const uint8_t *bitmap_196x196, const String &errMsgLn1, const String &errMsgLn2 = "") {
-  uint32_t hash = 2166136261u;
+  logPreviousWakeStats();
+  uint32_t hash = FNV1A_OFFSET_BASIS;
   hash = fnv1aHash(hash, &bitmap_196x196, sizeof(bitmap_196x196));
   hash = fnv1aHash(hash, errMsgLn1.c_str(), errMsgLn1.length() + 1);
   hash = fnv1aHash(hash, errMsgLn2.c_str(), errMsgLn2.length() + 1);
@@ -80,6 +129,7 @@ void showErrorScreen(const uint8_t *bitmap_196x196, const String &errMsgLn1, con
     LOG_INFO("Error screen already displayed, skipping refresh");
     return;
   }
+  shownWeatherScreenHash = 0;  // the panel is about to show something else
   initDisplay();
   do {
     drawError(bitmap_196x196, errMsgLn1, errMsgLn2);
@@ -93,8 +143,10 @@ void showErrorScreen(const uint8_t *bitmap_196x196, const String &errMsgLn1, con
 
 /* Put esp32 into ultra low-power deep sleep (<11μA).
  * Aligns wake time to the minute. Sleep times defined in config.
+ * A caller that already counts on the next wake passes it as `plannedWake`
+ * (see secondsUntilPlannedWake()).
  */
-void beginDeepSleep(unsigned long startTime, tm *timeInfo) {
+void beginDeepSleep(unsigned long startTime, tm *timeInfo, time_t plannedWake = 0) {
   // Snapshot the clock without waiting: WiFi is already off, so a clock that is
   // not set now will not become set. getLocalTime() would wait 5 s, and with a
   // 0 ms timeout it can return without reading the clock at all.
@@ -104,49 +156,14 @@ void beginDeepSleep(unsigned long startTime, tm *timeInfo) {
     LOG_WARNING("%s", TXT_REFERENCING_OLDER_TIME_NOTICE);
   }
 
-  // To simplify sleep time calculations, the current time stored by timeInfo
-  // will be converted to time relative to the WAKE_TIME. This way if a
-  // SLEEP_DURATION is not a multiple of 60 minutes it can be more trivially,
-  // aligned and it can easily be deterimined whether we must sleep for
-  // additional time due to bedtime.
-  // i.e. when curHour == 0, then timeInfo->tm_hour == WAKE_TIME
-  int bedtimeHour = INT_MAX;
-  if (BED_TIME != WAKE_TIME) {
-    bedtimeHour = (BED_TIME - WAKE_TIME + 24) % 24;
-  }
-
-  // time is relative to wake time
-  int curHour = (timeInfo->tm_hour - WAKE_TIME + 24) % 24;
-  const int curMinute = curHour * 60 + timeInfo->tm_min;
-  const int curSecond = curHour * 3600 + timeInfo->tm_min * 60 + timeInfo->tm_sec;
-  const int desiredSleepSeconds = SLEEP_DURATION * 60;
-  const int offsetMinutes = curMinute % SLEEP_DURATION;
-  const int offsetSeconds = curSecond % desiredSleepSeconds;
-
-  // align wake time to nearest multiple of SLEEP_DURATION
-  int sleepMinutes = SLEEP_DURATION - offsetMinutes;
-  if (desiredSleepSeconds - offsetSeconds < 120 ||
-      offsetSeconds / (float) desiredSleepSeconds >
-          0.95f) {  // if we have a sleep time less than 2 minutes OR less 5% SLEEP_DURATION,
-    // skip to next alignment
-    sleepMinutes += SLEEP_DURATION;
-  }
-
-  // estimated wake time, if this falls in a sleep period then sleepDuration
-  // must be adjusted
-  const int predictedWakeHour = ((curMinute + sleepMinutes) / 60) % 24;
-
-  uint64_t sleepDuration;
-  if (predictedWakeHour < bedtimeHour) {
-    sleepDuration = sleepMinutes * 60 - timeInfo->tm_sec;
-  } else {
-    const int hoursUntilWake = 24 - curHour;
-    sleepDuration = hoursUntilWake * 3600ULL - (timeInfo->tm_min * 60ULL + timeInfo->tm_sec);
-  }
+  const uint64_t sleepDuration =
+      secondsUntilPlannedWake(now, plannedWake, secondsUntilNextWake(*timeInfo, SLEEP_DURATION, BED_TIME, WAKE_TIME));
 
   printHeapUsage();
 
   esp_sleep_enable_timer_wakeup(rtcDriftScaleSleepUs(sleepDuration * 1000000ULL));
+  wakeStats.awakeMs = millis();
+  wakeStats.magic = WAKE_STATS_MAGIC;
   LOG_INFO("%s %ss", TXT_AWAKE_FOR, String((millis() - startTime) / 1000.0, 3).c_str());
   LOG_INFO("%s %llus", TXT_ENTERING_DEEP_SLEEP_FOR, sleepDuration);
   esp_deep_sleep_start();
@@ -156,6 +173,7 @@ void beginDeepSleep(unsigned long startTime, tm *timeInfo) {
 void publishMqtt(uint32_t batteryVoltage, uint8_t batteryPercent, int8_t wifiRSSI, unsigned long apiActivityDuration,
                  const sensor_readings &sensorReadings) {
   if (WiFi.status() == WL_CONNECTED) {
+    const unsigned long mqttStartTime = millis();
     sendMQTTStatus({.batteryVoltage = batteryVoltage,
                     .batteryPercentage = batteryPercent,
                     .wifiRSSI = wifiRSSI,
@@ -163,6 +181,7 @@ void publishMqtt(uint32_t batteryVoltage, uint8_t batteryPercent, int8_t wifiRSS
                     .temperature = sensorReadings.temperature,
                     .humidity = sensorReadings.humidity,
                     .pressure = sensorReadings.pressure});
+    wakeStats.mqttMs = millis() - mqttStartTime;
   }
 }
 #endif
@@ -185,13 +204,115 @@ void handleNetworkError(const unsigned char *icon, const String &statusStr, cons
 
 #if !defined(PIO_UNIT_TESTING)
 
+// The refresh time that the screen behind shownWeatherScreenHash shows in its
+// status bar; the screen's age counts from it.
+RTC_DATA_ATTR static time_t shownWeatherScreenTime = 0;
+
+/* Set the phase durations the previous wake recorded aside for
+ * logPreviousWakeStats() and start recording this wake.
+ */
+static void takePreviousWakeStats() {
+  previousWakeStats = wakeStats;
+  wakeStats = {};
+}
+
+/* Returns true if the weather screen on the panel may stay: it shows what a
+ * refresh would draw (`screenHash`, see ContentHashingDisplay) and will still
+ * be within display.maxScreenAgeMinutes at the next wake. That wake is then
+ * stored in `plannedWake`, and the device has to sleep until it: see
+ * secondsUntilPlannedWake().
+ */
+static bool weatherScreenIsCurrent(uint32_t screenHash, time_t &plannedWake) {
+  if (EPD_MAX_SCREEN_AGE_MINUTES <= 0 || screenHash == 0 || screenHash != shownWeatherScreenHash) {
+    return false;
+  }
+  const time_t now = time(nullptr);
+  tm localNow = {};
+  localtime_r(&now, &localNow);
+  const uint64_t secondsUntilWake = secondsUntilNextWake(localNow, SLEEP_DURATION, BED_TIME, WAKE_TIME);
+  if (!screenFreshUntilNextWake(shownWeatherScreenTime, now, secondsUntilWake, EPD_MAX_SCREEN_AGE_MINUTES)) {
+    return false;
+  }
+  plannedWake = now + static_cast<time_t>(secondsUntilWake);
+  return true;
+}
+
+/* Draw the weather screen except for its status bar.
+ */
+static void drawWeatherContent(const String &dateStr, const tm &timeInfo) {
+  drawCurrentConditions(environment_data);
+  LOG_INFO("Drawing current conditions");
+  drawOutlookGraph(environment_data, timeInfo);
+  LOG_INFO("Drawing outlook graph");
+  drawForecast(environment_data, timeInfo);
+  LOG_INFO("Drawing forecast");
+  drawLocationDate(CITY_STRING, dateStr);
+  LOG_INFO("Drawing location and date");
+  drawAlerts(environment_data, CITY_STRING, dateStr);
+}
+
+/* Hash what a refresh would draw, without touching the panel. The status bar
+ * enters the hash coarsely (see addStatusBarToContentHash()).
+ */
+static uint32_t hashWeatherScreen(const String &dateStr, const tm &timeInfo, const String &statusStr, int8_t wifiRSSI,
+                                  uint32_t batteryVoltage) {
+  // drawAlerts() edits the alerts it draws. Give them back as fetched, so that
+  // the render pass starts from the same data with or without this pass.
+  const auto fetchedAlerts = environment_data.alerts;
+  prepareDisplayCanvas();
+  display.beginContentHash();
+  drawWeatherContent(dateStr, timeInfo);
+  addStatusBarToContentHash(statusStr, wifiRSSI, batteryVoltage);
+  const uint32_t hash = display.endContentHash();
+  environment_data.alerts = fetchedAlerts;
+  return hash;
+}
+
+#if SOC_USB_SERIAL_JTAG_SUPPORTED
+// How long the built-in USB serial port stays detached from the host after a
+// power-on reset. Only resets pay for it; a wake from deep sleep does not.
+static constexpr uint32_t USB_SERIAL_REATTACH_MS = 250;
+
+/* Detach the built-in USB serial port from the host and attach it again after
+ * a power-on reset (power applied, or the RST button).
+ *
+ * With the cable plugged in, the host starts enumerating the chip the moment
+ * the reset is released. macOS then takes the ESP32-C6 for a low-speed device,
+ * fails to address it and gives up until the device disconnects, so the port
+ * never appears during that boot. The same port enumerates when the host
+ * first sees it a moment later (cable plugged in after the reset, or a wake
+ * from deep sleep, where the firmware starts sooner). Taking both data lines
+ * low makes the host see a disconnect and detect the device again.
+ */
+static void reattachUsbSerialAfterPowerOn() {
+  if (esp_reset_reason() != ESP_RST_POWERON) {
+    return;
+  }
+  usb_serial_jtag_pull_override_vals_t pulls = {};
+  pulls.dp_pd = true;
+  pulls.dm_pd = true;
+  usb_serial_jtag_ll_phy_enable_pull_override(&pulls);
+  delay(USB_SERIAL_REATTACH_MS);
+  // Restore the full-speed pull-up before handing the pulls back to the USB
+  // controller, as the Arduino core does.
+  pulls = {};
+  pulls.dp_pu = true;
+  usb_serial_jtag_ll_phy_enable_pull_override(&pulls);
+  usb_serial_jtag_ll_phy_disable_pull_override();
+}
+#endif  // SOC_USB_SERIAL_JTAG_SUPPORTED
+
 /* Program entry point.
  */
 void setup() {
   unsigned long startTime = millis();
+#if SOC_USB_SERIAL_JTAG_SUPPORTED
+  reattachUsbSerialAfterPowerOn();
+#endif
   Serial.begin(115200);
 
   printHeapUsage();
+  takePreviousWakeStats();
 
   // Correct the wall clock for the slow-clock drift accumulated during the
   // previous deep sleep. Must run before any path (low battery, WiFi
@@ -226,7 +347,8 @@ void setup() {
           drawError(battery_alert_0deg_196x196, TXT_LOW_BATTERY);
         } while (display.nextPage());
         powerOffDisplay();
-        shownErrorScreenHash = 0;  // the panel no longer shows a network error
+        shownErrorScreenHash = 0;    // the panel no longer shows a network error
+        shownWeatherScreenHash = 0;  // nor the weather screen
       }
 
       if (batteryVoltage <= CRIT_LOW_BATTERY_VOLTAGE) {  // critically low battery
@@ -279,6 +401,7 @@ void setup() {
   // START WIFI
   int8_t wifiRSSI = 0;  // “Received Signal Strength Indicator"
   wl_status_t wifiStatus = startWiFi(wifiRSSI);
+  wakeStats.wifiMs = millis() - networkStartTime;
   if (wifiStatus != WL_CONNECTED) {  // WiFi Connection Failed
     sensorExecution.close();
     killWiFi();
@@ -292,7 +415,9 @@ void setup() {
     beginDeepSleep(startTime, &timeInfo);
   }
 
+  const unsigned long timeSyncStartTime = millis();
   bool timeConfigured = configureTime(&timeInfo);
+  wakeStats.timeSyncMs = millis() - timeSyncStartTime;
 
   if (!timeConfigured) {
     LOG_WARNING("%s", TXT_TIME_SYNCHRONIZATION_FAILED);
@@ -308,6 +433,8 @@ void setup() {
   auto fetchBundle = createFetchBundle(environment_data);
   auto results = executeParallel(fetchBundle.ops);
   setCpuFrequencyMhz(CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ);
+  wakeStats.fetchMs = millis() - apiRequestsStartTime;
+  tlsSessionTransportCounts(wakeStats.tlsHandshakes, wakeStats.tlsResumed);
   for (size_t i = 0; i < fetchBundle.ops.size(); ++i) {
     if (!results[i].isOk() && fetchBundle.ops[i]->shouldAbortOnFailure()) {
       statusStr = fetchBundle.ops[i]->name();
@@ -334,33 +461,55 @@ void setup() {
   long networkDuration = millis() - networkStartTime;
   LOG_INFO("Network operations took %ss", String(networkDuration / 1000.0, 3).c_str());
 
-  environment_data.sun = getSunState(LAT.toDouble(), LON.toDouble());
-  environment_data.moon = getMoonState(LAT.toDouble(), LON.toDouble());
+  const unsigned long drawStartTime = millis();
+  // Sun and moon states change slowly and cost a few hundred milliseconds of
+  // software floating point, so they are reused across wakes.
+  const time_t now = time(nullptr);
+  environment_data.sun = getSunStateCached(LAT.toDouble(), LON.toDouble(), now);
+  environment_data.moon = getMoonStateCached(LAT.toDouble(), LON.toDouble(), now);
 
   String refreshTimeStr;
   getRefreshTimeStr(refreshTimeStr, timeConfigured, &timeInfo);
+  tm refreshTimeInfo = timeInfo;  // mktime() may normalize its argument
+  const time_t refreshTime = mktime(&refreshTimeInfo);
   String dateStr;
   getDateStr(dateStr, &timeInfo);
 
-  // RENDER FULL REFRESH
-  initDisplay();
-  do {
-    drawCurrentConditions(environment_data);
-    LOG_INFO("Drawing current conditions");
-    drawOutlookGraph(environment_data, timeInfo);
-    LOG_INFO("Drawing outlook graph");
-    drawForecast(environment_data, timeInfo);
-    LOG_INFO("Drawing forecast");
-    drawLocationDate(CITY_STRING, dateStr);
-    LOG_INFO("Drawing location and date");
-    drawAlerts(environment_data, CITY_STRING, dateStr);
-    drawStatusBar(statusStr, refreshTimeStr, wifiRSSI, batteryVoltage);
-  } while (display.nextPage());
-  powerOffDisplay();
-  shownErrorScreenHash = 0;  // the weather screen replaced any error screen
+  // With display.maxScreenAgeMinutes set, leave the panel alone while it
+  // already shows this screen.
+  uint32_t screenHash = 0;
+  if (EPD_MAX_SCREEN_AGE_MINUTES > 0) {
+    screenHash = hashWeatherScreen(dateStr, timeInfo, statusStr, wifiRSSI, batteryVoltage);
+  }
+  wakeStats.drawMs = millis() - drawStartTime;
+  logPreviousWakeStats();
+
+  time_t plannedWake = 0;
+  if (weatherScreenIsCurrent(screenHash, plannedWake)) {
+    LOG_INFO("Screen content unchanged, skipping the panel refresh");
+  } else {
+    // RENDER FULL REFRESH
+    const unsigned long panelStartTime = millis();
+    shownWeatherScreenHash = 0;  // not known to be complete until the refresh ends
+    initDisplay();
+    do {
+      drawWeatherContent(dateStr, timeInfo);
+      drawStatusBar(statusStr, refreshTimeStr, wifiRSSI, batteryVoltage);
+    } while (display.nextPage());
+    // GxEPD2 only logs a BUSY timeout; remember the screen as displayed only
+    // if every BUSY wait of this render completed.
+    const bool refreshCompleted = epdRefreshCompleted();
+    powerOffDisplay();
+    shownErrorScreenHash = 0;  // the weather screen replaced any error screen
+    if (refreshCompleted) {
+      shownWeatherScreenHash = screenHash;
+      shownWeatherScreenTime = refreshTime;
+    }
+    wakeStats.panelMs = millis() - panelStartTime;
+  }
 
   // DEEP SLEEP
-  beginDeepSleep(startTime, &timeInfo);
+  beginDeepSleep(startTime, &timeInfo, plannedWake);
 }  // end setup
 
 /* This will never run
