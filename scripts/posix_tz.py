@@ -39,10 +39,13 @@ _CLOCK = r"\d{1,3}(?::\d{1,2}(?::\d{1,2})?)?"
 _OFFSET = rf"[+\-]?{_CLOCK}"
 _DATE = r"(?:M\d{1,2}\.\d\.\d|J\d{1,3}|\d{1,3})"
 _TRANSITION = rf"{_DATE}(?:/{_OFFSET})?"
+# re.ASCII: without it \d also matches the digits of other scripts, which
+# int() accepts and the device does not read.
 _POSIX_RE = re.compile(
     rf"(?P<std>{_ABBREVIATION})(?P<std_offset>{_OFFSET})"
     rf"(?:(?P<dst>{_ABBREVIATION})(?P<dst_offset>{_OFFSET})?"
-    rf"(?:,(?P<start>{_TRANSITION}),(?P<end>{_TRANSITION}))?)?"
+    rf"(?:,(?P<start>{_TRANSITION}),(?P<end>{_TRANSITION}))?)?",
+    re.ASCII,
 )
 
 # Limits of a POSIX TZ string that the C library on the device (newlib,
@@ -52,8 +55,12 @@ _POSIX_RE = re.compile(
 _ABBREVIATION_MAX = 10  # newlib's TZNAME_MAX; a longer one drops the whole string
 _OFFSET_HOURS_MAX = 24  # POSIX
 # Zone files extend the changeover time from POSIX's 0..24 hours to -167..167
-# (America/Nuuk has /-1, Asia/Jerusalem /26). The toolchain's newlib reads
-# both; test_c_library_reads_changeover_times_beyond_one_day keeps watch.
+# (America/Nuuk has /-1, Asia/Jerusalem /26). The pinned toolchain's newlib
+# reads both, but the sign only as of its release esp-4.3.0_20261030
+# (espressif/newlib-esp32, tzset_r.c); earlier releases and the esp-4.6.0
+# branch have no code for it. When a toolchain update loses it,
+# test_c_library_reads_changeover_times_beyond_one_day fails: reject negative
+# changeover times here then.
 _CHANGEOVER_HOURS_MAX = 167
 
 

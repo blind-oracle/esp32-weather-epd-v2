@@ -171,7 +171,8 @@ static void test_configured_timezone_follows_daylight_saving() {
 /* The build hands a zone's rule to the C library as the timezone database has
  * it, and two rules there go beyond POSIX's changeover time of 0 to 24 hours.
  * scripts/posix_tz.py accepts them because the library reads them; this test
- * fails if a toolchain update changes that.
+ * fails if a toolchain update changes that. Not every newlib release reads the
+ * negative time: see _CHANGEOVER_HOURS_MAX there.
  */
 static void test_c_library_reads_changeover_times_beyond_one_day() {
   // America/Nuuk: summer time starts an hour before the last Sunday of March.
